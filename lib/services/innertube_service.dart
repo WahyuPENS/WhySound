@@ -118,6 +118,110 @@ class InnerTubeService {
     return playlists;
   }
 
+  static bool _isValidHttpUrl(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+  }
+
+  /// Picks the highest-bitrate playable audio stream URL from an InnerTube
+  /// `/youtubei/v1/player` JSON payload, preferring `adaptiveFormats` audio-only
+  /// entries and falling back to `formats` when needed.
+  static String? extractBestAudioUrl(Map<String, dynamic> playerJson) {
+    final streaming = playerJson['streamingData'];
+    if (streaming is! Map) return null;
+
+    String? pickFrom(dynamic list, {required bool audioOnly}) {
+      if (list is! List) return null;
+      final candidates = <({String url, int bitrate})>[];
+      for (final item in list) {
+        if (item is! Map) continue;
+        final rawUrl = item['url']?.toString().trim() ?? '';
+        if (rawUrl.isEmpty || !_isValidHttpUrl(rawUrl)) continue;
+        final mime = (item['mimeType']?.toString() ?? '').toLowerCase();
+        if (audioOnly && !mime.startsWith('audio/')) continue;
+        final bitrate = (item['bitrate'] as num?)?.toInt() ?? 0;
+        candidates.add((url: rawUrl, bitrate: bitrate));
+      }
+      if (candidates.isEmpty) return null;
+      candidates.sort((a, b) => b.bitrate.compareTo(a.bitrate));
+      return candidates.first.url;
+    }
+
+    return pickFrom(streaming['adaptiveFormats'], audioOnly: true) ??
+        pickFrom(streaming['formats'], audioOnly: false);
+  }
+
+  /// Independent fallback calling YouTube's InnerTube `/player` API directly so
+  /// audio-only URLs still resolve even if video-only streams return HTTP 403.
+  Future<String?> getDirectAudioUrl(String videoId, {String? cookie}) async {
+    final id = videoId.trim();
+    if (id.isEmpty) return null;
+
+    final clients = <Map<String, dynamic>>[
+      {
+        'clientName': 'ANDROID',
+        'clientVersion': '20.10.38',
+        'osName': 'Android',
+        'osVersion': '11',
+        'hl': 'en',
+        'gl': 'US',
+      },
+      {
+        'clientName': 'IOS',
+        'clientVersion': '20.10.4',
+        'deviceMake': 'Apple',
+        'deviceModel': 'iPhone16,2',
+        'osName': 'iOS',
+        'osVersion': '18.1.0.22B83',
+        'hl': 'en',
+        'gl': 'US',
+      },
+    ];
+
+    for (final client in clients) {
+      try {
+        final hdrs = <String, String>{
+          'Content-Type': 'application/json',
+        };
+        if (cookie != null && cookie.isNotEmpty) {
+          hdrs['Cookie'] = cookie;
+          final sapisid = extractSapisid(cookie);
+          if (sapisid != null) {
+            final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+            final hash = sha1
+                .convert(utf8.encode('$ts $sapisid https://www.youtube.com'))
+                .toString();
+            hdrs['Authorization'] = 'SAPISIDHASH ${ts}_$hash';
+            hdrs['Origin'] = 'https://www.youtube.com';
+          }
+        }
+        final res = await http
+            .post(
+              Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
+              headers: hdrs,
+              body: jsonEncode({
+                'videoId': id,
+                'context': {'client': client},
+              }),
+            )
+            .timeout(const Duration(seconds: 12));
+        if (res.statusCode != 200) continue;
+        final decoded = jsonDecode(res.body);
+        if (decoded is! Map<String, dynamic>) continue;
+        final status =
+            (decoded['playabilityStatus'] as Map?)?['status']?.toString();
+        if (status != 'OK') continue;
+        final url = extractBestAudioUrl(decoded);
+        if (url != null) return url;
+      } catch (_) {
+        // Try next client.
+      }
+    }
+    return null;
+  }
+
   void _collectSongs(
     dynamic node,
     List<Song> out,

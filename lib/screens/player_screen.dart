@@ -28,6 +28,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   bool _showLyrics = false;
   bool _loadingLyrics = false;
   LyricsResult? _lyrics;
+  final _lyricsScrollCtrl = ScrollController();
+  List<GlobalKey> _lyricKeys = [];
+  int _lastAutoScrolledIdx = -1;
+  DateTime? _userScrollPauseUntil;
 
   StreamSubscription<bool>? _playSub;
   StreamSubscription<bool>? _busySub;
@@ -56,6 +60,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         _dur = s?.duration ?? Duration.zero;
         _draggingMs = null;
         _lyrics = null;
+        _lyricKeys = [];
+        _lastAutoScrolledIdx = -1;
       });
       if (_showLyrics && s != null) _loadLyrics(s);
     });
@@ -84,6 +90,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     if (mounted && _song?.videoId == song.videoId) {
       setState(() {
         _lyrics = res;
+        _lyricKeys = List.generate(res.synced.length, (_) => GlobalKey());
+        _lastAutoScrolledIdx = -1;
         _loadingLyrics = false;
       });
     }
@@ -91,6 +99,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   void dispose() {
+    _lyricsScrollCtrl.dispose();
     _playSub?.cancel();
     _busySub?.cancel();
     _songSub?.cancel();
@@ -219,29 +228,64 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       for (var i = 0; i < res.synced.length; i++) {
         if (_pos >= res.synced[i].time) activeIdx = i;
       }
-      return ListView.builder(
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
-        itemCount: res.synced.length,
-        itemBuilder: (_, i) {
-          final line = res.synced[i];
-          final active = i == activeIdx;
-          return GestureDetector(
-            onTap: () => _player.seek(line.time),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: AnimatedDefaultTextStyle(
-                duration: const Duration(milliseconds: 200),
-                style: TextStyle(
-                  fontSize: active ? 20 : 16,
-                  fontWeight: active ? FontWeight.bold : FontWeight.w500,
-                  color: active ? Colors.white : Colors.white38,
-                  height: 1.35,
-                ),
-                child: Text(line.text, textAlign: TextAlign.center),
-              ),
-            ),
-          );
+      if (_lyricKeys.length != res.synced.length) {
+        _lyricKeys = List.generate(res.synced.length, (_) => GlobalKey());
+      }
+      final pauseUntil = _userScrollPauseUntil;
+      final canAutoScroll = pauseUntil == null || DateTime.now().isAfter(pauseUntil);
+      if (activeIdx >= 0 &&
+          activeIdx < _lyricKeys.length &&
+          activeIdx != _lastAutoScrolledIdx &&
+          canAutoScroll) {
+        _lastAutoScrolledIdx = activeIdx;
+        final key = _lyricKeys[activeIdx];
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final ctx = key.currentContext;
+          if (ctx != null) {
+            Scrollable.ensureVisible(
+              ctx,
+              alignment: 0.42,
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOutCubic,
+            );
+          }
+        });
+      }
+      return NotificationListener<UserScrollNotification>(
+        onNotification: (_) {
+          _userScrollPauseUntil = DateTime.now().add(const Duration(seconds: 4));
+          return false;
         },
+        child: SingleChildScrollView(
+          controller: _lyricsScrollCtrl,
+          padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 8),
+          child: Column(
+            children: [
+              for (var i = 0; i < res.synced.length; i++)
+                GestureDetector(
+                  key: _lyricKeys[i],
+                  onTap: () {
+                    _userScrollPauseUntil = null;
+                    _player.seek(res.synced[i].time);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: AnimatedDefaultTextStyle(
+                      duration: const Duration(milliseconds: 200),
+                      style: TextStyle(
+                        fontSize: i == activeIdx ? 20 : 16,
+                        fontWeight: i == activeIdx ? FontWeight.bold : FontWeight.w500,
+                        color: i == activeIdx ? Colors.white : Colors.white38,
+                        height: 1.35,
+                      ),
+                      child: Text(res.synced[i].text, textAlign: TextAlign.center),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
       );
     }
     return SingleChildScrollView(

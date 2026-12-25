@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mpv_audio_kit/mpv_audio_kit.dart';
-import '../models/song.dart';
 import '../models/eq_preset.dart';
-import '../services/ytmusic_service.dart';
-import '../services/storage_service.dart';
+import '../models/song.dart';
 import '../services/innertube_service.dart';
+import '../services/storage_service.dart';
+import '../services/ytmusic_service.dart';
 import 'library_provider.dart';
 
 enum WhyRepeatMode { off, all, one }
@@ -25,13 +25,17 @@ class WhyPlayer {
   late final InnerTubeService _innertube = _ref.read(innertubeProvider);
 
   bool _initialized = false;
+  bool _disposed = false;
   bool _busy = false;
   bool _playing = false;
   bool _shuffle = false;
   bool _autoRadio = true;
-  bool _manualSkip = false;
   bool _loadingRadio = false;
   WhyRepeatMode _repeatMode = WhyRepeatMode.off;
+
+  int _loadToken = 0;
+  int _completedHandledToken = -1;
+  int _retriedErrorToken = -1;
 
   List<Song> _queue = [];
   int _currentIndex = -1;
@@ -41,8 +45,8 @@ class WhyPlayer {
   bool _eqEnabled = true;
 
   StreamSubscription<MpvPlaybackState>? _stateSub;
-  StreamSubscription<Playlist>? _playlistSub;
   StreamSubscription<PlayerError>? _errSub;
+  StreamSubscription<MediaSessionCommand>? _mediaCmdSub;
 
   final _nowPlaying = StreamController<Song?>.broadcast();
   final _playingCtrl = StreamController<bool>.broadcast();
@@ -80,126 +84,219 @@ class WhyPlayer {
   bool get eqEnabled => _eqEnabled;
 
   Future<void> init() async {
-    if (_initialized) return;
+    if (_initialized || _disposed) return;
     _listenPlayback();
-    await _registerResolver();
-    await _player.setMediaSession(const MediaSession());
+    try {
+      await _player.setMediaSession(
+        const MediaSession(autoApplyPlaylistNavigation: false),
+      );
+    } catch (_) {}
     await _restoreEq();
     _autoRadio = await _storage.loadAutoRadio();
     _initialized = true;
   }
 
-  Future<void> _registerResolver() async {
-    await _player.setSourceResolver((request) async {
-      final id = request.media.extras?['videoId'] as String?;
-      if (id == null) return null;
-      _setBusy(true);
-      try {
-        try {
-          return await _yt.getAudioUrl(id);
-        } catch (_) {
-          return await _yt.getAudioUrl(id, refresh: true);
-        }
-      } catch (e) {
-        _errorCtrl.add('Gagal memuat audio: $e');
-        rethrow;
-      } finally {
-        _setBusy(false);
-      }
-    });
-  }
-
   void _listenPlayback() {
     _stateSub = _player.stream.playbackState.listen((state) {
+      if (_disposed) return;
       if (state == MpvPlaybackState.playing) {
         _setPlaying(true);
+        _setBusy(false);
       } else if (state == MpvPlaybackState.paused) {
         _setPlaying(false);
       } else if (state == MpvPlaybackState.completed) {
-        _handleTrackCompleted();
+        _setPlaying(false);
+        if (!_busy && _completedHandledToken != _loadToken) {
+          _completedHandledToken = _loadToken;
+          unawaited(_handleTrackCompleted());
+        }
       }
     });
 
-    _playlistSub = _player.stream.playlist.listen((playlist) {
-      final idx = playlist.index;
-      if (idx < 0 || idx >= _queue.length || idx == _currentIndex) return;
-
-      if (_repeatMode == WhyRepeatMode.one && !_manualSkip && _currentIndex >= 0) {
-        _player.jump(_currentIndex);
-        _player.play();
-        return;
+    _mediaCmdSub = _player.stream.mediaSessionCommands.listen((cmd) {
+      if (_disposed) return;
+      switch (cmd) {
+        case MediaSessionCommandNext():
+          unawaited(playNext());
+        case MediaSessionCommandPrevious():
+          unawaited(playPrev());
+        case _:
+          break;
       }
-      _manualSkip = false;
-      _currentIndex = idx;
-      final song = _queue[idx];
-      _nowPlaying.add(song);
-      _updateMediaSession(song);
-      _ref.read(libraryProvider.notifier).recordHistory(song);
     });
 
     _errSub = _player.stream.error.listen((e) {
+      if (_disposed) return;
       final cur = currentSong;
-      if (cur != null) _yt.invalidate(cur.videoId);
-      _errorCtrl.add(e.message);
+      if (cur != null) {
+        _yt.invalidate(cur.videoId);
+        if (!_busy && _retriedErrorToken != _loadToken && _currentIndex >= 0) {
+          _retriedErrorToken = _loadToken;
+          unawaited(_loadAndPlayIndex(_currentIndex, forceRefresh: true));
+          return;
+        }
+      }
+      _emitError(e.message);
     });
   }
 
-  Future<void> _handleTrackCompleted() async {
-    if (_repeatMode == WhyRepeatMode.one && _currentIndex >= 0) {
-      await _player.seek(Duration.zero);
-      await _player.play();
-      return;
+  Future<void> _loadAndPlayIndex(
+    int index, {
+    bool forceRefresh = false,
+  }) async {
+    if (_disposed || index < 0 || index >= _queue.length) return;
+    final token = ++_loadToken;
+    _completedHandledToken = -1;
+    if (!forceRefresh) {
+      _retriedErrorToken = -1;
     }
 
-    if (_currentIndex >= _queue.length - 1) {
-      if (_repeatMode == WhyRepeatMode.all && _queue.isNotEmpty) {
-        await jumpTo(0);
-        return;
-      }
-      if (_autoRadio && currentSong != null && !_loadingRadio) {
-        _loadingRadio = true;
+    _currentIndex = index;
+    final song = _queue[index];
+    _setBusy(true);
+    _safeAdd(_nowPlaying, song);
+    unawaited(_ref.read(libraryProvider.notifier).recordHistory(song));
+    await _updateMediaSession(song);
+
+    try {
+      AudioStreamSource source;
+      try {
         try {
-          final seed = currentSong!;
-          final cookie = _ref.read(libraryProvider).ytCookie;
-          var nextTracks = await _innertube.getRadioQueue(
-            seed.videoId,
-            cookie: cookie.isNotEmpty ? cookie : null,
-          );
-          if (nextTracks.isEmpty) {
-            final fallback = await _yt.searchSongs('${seed.artist} audio', limit: 10);
-            nextTracks = fallback.where((s) => s.videoId != seed.videoId).toList();
-          }
-          final existing = _queue.map((e) => e.videoId).toSet();
-          final fresh = nextTracks.where((s) => !existing.contains(s.videoId)).toList();
-          if (fresh.isNotEmpty) {
-            final startAt = _queue.length;
-            final merged = [..._queue, ...fresh];
-            await openQueue(merged, startIndex: startAt);
-            return;
-          }
+          source = await _yt.getAudioSource(song.videoId, refresh: forceRefresh);
         } catch (_) {
-        } finally {
-          _loadingRadio = false;
+          if (forceRefresh) rethrow;
+          source = await _yt.getAudioSource(song.videoId, refresh: true);
+        }
+      } catch (ytErr) {
+        final cookie = _ref.read(libraryProvider).ytCookie;
+        final fallbackUrl = await _innertube.getDirectAudioUrl(
+          song.videoId,
+          cookie: cookie.isNotEmpty ? cookie : null,
+        );
+        if (fallbackUrl != null) {
+          source = AudioStreamSource(url: fallbackUrl);
+        } else {
+          throw ytErr;
         }
       }
-      _setPlaying(false);
+
+      if (token != _loadToken || _disposed) return;
+
+      final uri = YTMusicService.parseValidHttpUri(source.url);
+      if (uri == null) {
+        throw const FormatException('URL stream audio tidak valid');
+      }
+
+      final safeHeaders = YTMusicService.sanitizeHeaders(source.headers);
+      await _player.open(
+        Media(
+          uri.toString(),
+          httpHeaders: safeHeaders.isEmpty ? null : safeHeaders,
+          extras: {
+            'videoId': song.videoId,
+            'title': song.title,
+            'artist': song.artist,
+          },
+        ),
+        play: true,
+      );
+
+      if (token != _loadToken || _disposed) return;
+      unawaited(_prefetchNext());
+    } catch (e) {
+      if (token == _loadToken && !_disposed) {
+        _setPlaying(false);
+        _emitError('Gagal memuat audio: $e');
+      }
+    } finally {
+      if (token == _loadToken && !_disposed) {
+        _setBusy(false);
+      }
     }
   }
 
-  Future<void> _updateMediaSession(Song song) async {
+  Future<void> _prefetchNext() async {
+    final nextIdx = _currentIndex + 1;
+    if (nextIdx < 0 || nextIdx >= _queue.length || _disposed) return;
+    final nextSong = _queue[nextIdx];
     try {
-      final artUri = Uri.tryParse(song.bestThumbnail);
+      await _yt.getAudioSource(nextSong.videoId);
+    } catch (_) {}
+  }
+
+  Future<void> _handleTrackCompleted() async {
+    if (_disposed || _queue.isEmpty || _currentIndex < 0) return;
+
+    if (_repeatMode == WhyRepeatMode.one) {
+      _completedHandledToken = -1;
+      try {
+        await _player.seek(Duration.zero);
+        await _player.play();
+        _setPlaying(true);
+      } catch (_) {
+        await _loadAndPlayIndex(_currentIndex);
+      }
+      return;
+    }
+
+    if (_currentIndex + 1 < _queue.length) {
+      await _loadAndPlayIndex(_currentIndex + 1);
+      return;
+    }
+
+    if (_repeatMode == WhyRepeatMode.all) {
+      await _loadAndPlayIndex(0);
+      return;
+    }
+
+    if (_autoRadio && currentSong != null && !_loadingRadio) {
+      _loadingRadio = true;
+      try {
+        final seed = currentSong!;
+        final cookie = _ref.read(libraryProvider).ytCookie;
+        var nextTracks = await _innertube.getRadioQueue(
+          seed.videoId,
+          cookie: cookie.isNotEmpty ? cookie : null,
+        );
+        if (nextTracks.isEmpty) {
+          final fallback =
+              await _yt.searchSongs('${seed.artist} audio', limit: 10);
+          nextTracks =
+              fallback.where((s) => s.videoId != seed.videoId).toList();
+        }
+        final existing = _queue.map((e) => e.videoId).toSet();
+        final fresh =
+            nextTracks.where((s) => !existing.contains(s.videoId)).toList();
+        if (fresh.isNotEmpty && !_disposed) {
+          final startAt = _queue.length;
+          _queue = [..._queue, ...fresh];
+          _safeAdd(_queueCtrl, List.unmodifiable(_queue));
+          await _loadAndPlayIndex(startAt);
+          return;
+        }
+      } catch (_) {
+      } finally {
+        _loadingRadio = false;
+      }
+    }
+
+    _setPlaying(false);
+  }
+
+  Future<void> _updateMediaSession(Song song) async {
+    if (_disposed) return;
+    try {
+      final artUri = YTMusicService.parseValidHttpUri(song.bestThumbnail);
       await _player.setMediaSession(
-        artUri != null
-            ? MediaSession(
-                title: song.title,
-                artist: song.artist,
-                artwork: MediaSessionArtwork.uri(artUri),
-              )
-            : MediaSession(
-                title: song.title,
-                artist: song.artist,
-              ),
+        MediaSession(
+          title: song.title,
+          artist: song.artist,
+          duration: song.duration,
+          autoApplyPlaylistNavigation: false,
+          artwork: artUri != null
+              ? MediaSessionArtwork.uri(artUri)
+              : MediaSessionArtwork.none,
+        ),
       );
     } catch (_) {}
   }
@@ -228,7 +325,7 @@ class WhyPlayer {
         SuperequalizerEffect(params: params),
       ]);
     } catch (e) {
-      _errorCtrl.add('EQ: $e');
+      _emitError('EQ: $e');
     }
   }
 
@@ -236,53 +333,36 @@ class WhyPlayer {
     try {
       await _player.setVolumeGain(_preamp.clamp(-12.0, 12.0).toDouble());
     } catch (e) {
-      _errorCtrl.add('Preamp: $e');
+      _emitError('Preamp: $e');
     }
   }
+
+  void _safeAdd<T>(StreamController<T> ctrl, T value) {
+    if (!_disposed && !ctrl.isClosed) {
+      ctrl.add(value);
+    }
+  }
+
+  void _emitError(String message) => _safeAdd(_errorCtrl, message);
 
   void _setPlaying(bool v) {
     if (_playing == v) return;
     _playing = v;
-    _playingCtrl.add(v);
+    _safeAdd(_playingCtrl, v);
   }
 
   void _setBusy(bool v) {
     if (_busy == v) return;
     _busy = v;
-    _busyCtrl.add(v);
+    _safeAdd(_busyCtrl, v);
   }
 
   Future<void> openQueue(List<Song> songs, {int startIndex = 0}) async {
-    if (songs.isEmpty) return;
-    _setBusy(true);
-    try {
-      await init();
-      _manualSkip = true;
-      _queue = List.of(songs);
-      _currentIndex = startIndex.clamp(0, _queue.length - 1);
-      _queueCtrl.add(_queue);
-
-      final song = _queue[_currentIndex];
-      _nowPlaying.add(song);
-      await _updateMediaSession(song);
-      _ref.read(libraryProvider.notifier).recordHistory(song);
-
-      final medias = _queue
-          .map((s) => Media(
-                'resolve://${s.videoId}',
-                extras: {'videoId': s.videoId},
-              ))
-          .toList();
-
-      await _player.openAll(medias, index: _currentIndex, play: true);
-    } catch (e) {
-      _setPlaying(false);
-      _errorCtrl.add('Gagal memutar: $e');
-      rethrow;
-    } finally {
-      _manualSkip = false;
-      _setBusy(false);
-    }
+    if (songs.isEmpty || _disposed) return;
+    await init();
+    _queue = List.of(songs);
+    _safeAdd(_queueCtrl, List.unmodifiable(_queue));
+    await _loadAndPlayIndex(startIndex.clamp(0, _queue.length - 1));
   }
 
   Future<void> playNextInQueue(Song song) async {
@@ -292,7 +372,7 @@ class WhyPlayer {
     }
     final insertAt = (_currentIndex + 1).clamp(0, _queue.length);
     _queue.insert(insertAt, song);
-    _queueCtrl.add(_queue);
+    _safeAdd(_queueCtrl, List.unmodifiable(_queue));
   }
 
   Future<void> addToQueue(Song song) async {
@@ -301,19 +381,20 @@ class WhyPlayer {
       return;
     }
     _queue.add(song);
-    _queueCtrl.add(_queue);
+    _safeAdd(_queueCtrl, List.unmodifiable(_queue));
   }
 
   Future<void> toggleShuffle() async {
     _shuffle = !_shuffle;
     if (_shuffle && _queue.length > 2 && _currentIndex >= 0) {
       final cur = _queue[_currentIndex];
-      final rest = _queue.where((s) => s.videoId != cur.videoId).toList()..shuffle();
+      final rest = _queue.where((s) => s.videoId != cur.videoId).toList()
+        ..shuffle();
       _queue = [cur, ...rest];
       _currentIndex = 0;
-      _queueCtrl.add(_queue);
+      _safeAdd(_queueCtrl, List.unmodifiable(_queue));
     }
-    _modeCtrl.add(null);
+    _safeAdd(_modeCtrl, null);
   }
 
   void cycleRepeatMode() {
@@ -322,70 +403,64 @@ class WhyPlayer {
       WhyRepeatMode.all => WhyRepeatMode.one,
       WhyRepeatMode.one => WhyRepeatMode.off,
     };
-    _modeCtrl.add(null);
+    _safeAdd(_modeCtrl, null);
   }
 
   Future<void> toggleAutoRadio() async {
     _autoRadio = !_autoRadio;
     await _storage.saveAutoRadio(_autoRadio);
-    _modeCtrl.add(null);
+    _safeAdd(_modeCtrl, null);
   }
 
   Future<void> jumpTo(int index) async {
-    if (index < 0 || index >= _queue.length) return;
-    try {
-      await init();
-      _manualSkip = true;
-      await openQueue(_queue, startIndex: index);
-    } catch (e) {
-      _errorCtrl.add('Gagal berpindah lagu: $e');
-    } finally {
-      _manualSkip = false;
-    }
+    if (index < 0 || index >= _queue.length || _disposed) return;
+    await init();
+    await _loadAndPlayIndex(index);
   }
 
   Future<void> playNext() async {
-    if (_queue.isEmpty) return;
-    _manualSkip = true;
-    try {
-      if (_currentIndex + 1 < _queue.length) {
-        await jumpTo(_currentIndex + 1);
-      } else if (_repeatMode == WhyRepeatMode.all) {
-        await jumpTo(0);
-      } else if (_autoRadio) {
-        await _handleTrackCompleted();
-      }
-    } finally {
-      _manualSkip = false;
+    if (_queue.isEmpty || _disposed) return;
+    if (_currentIndex + 1 < _queue.length) {
+      await jumpTo(_currentIndex + 1);
+    } else if (_repeatMode == WhyRepeatMode.all) {
+      await jumpTo(0);
+    } else if (_autoRadio) {
+      await _handleTrackCompleted();
     }
   }
 
   Future<void> playPrev() async {
-    if (_queue.isEmpty) return;
+    if (_queue.isEmpty || _disposed) return;
     if (position.inSeconds > 4) {
       await seek(Duration.zero);
       return;
     }
-    _manualSkip = true;
-    try {
-      final prev = _currentIndex > 0 ? _currentIndex - 1 : _queue.length - 1;
-      await jumpTo(prev);
-    } finally {
-      _manualSkip = false;
-    }
+    final prev = _currentIndex > 0 ? _currentIndex - 1 : _queue.length - 1;
+    await jumpTo(prev);
   }
 
   Future<void> togglePlay() async {
+    if (_disposed) return;
     try {
       if (_playing) {
         await _player.pause();
         _setPlaying(false);
       } else {
-        await _player.play();
-        _setPlaying(true);
+        final pbState = _player.state.playbackState;
+        if (pbState == MpvPlaybackState.completed) {
+          _completedHandledToken = -1;
+          await _player.seek(Duration.zero);
+          await _player.play();
+          _setPlaying(true);
+        } else if (pbState == MpvPlaybackState.idle && currentSong != null) {
+          await _loadAndPlayIndex(_currentIndex);
+        } else {
+          await _player.play();
+          _setPlaying(true);
+        }
       }
     } catch (e) {
-      _errorCtrl.add('$e');
+      _emitError('$e');
     }
   }
 
@@ -393,7 +468,7 @@ class WhyPlayer {
     try {
       await _player.seek(pos);
     } catch (e) {
-      _errorCtrl.add('$e');
+      _emitError('$e');
     }
   }
 
@@ -429,9 +504,10 @@ class WhyPlayer {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     await _stateSub?.cancel();
-    await _playlistSub?.cancel();
     await _errSub?.cancel();
+    await _mediaCmdSub?.cancel();
     await _nowPlaying.close();
     await _playingCtrl.close();
     await _busyCtrl.close();
