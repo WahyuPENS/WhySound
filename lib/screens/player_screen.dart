@@ -38,6 +38,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   StreamSubscription<Song?>? _songSub;
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<void>? _modeSub;
+  StreamSubscription<String>? _errSub;
+  String? _lastError;
   late final WhyPlayer _player;
 
   @override
@@ -59,6 +61,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         _pos = Duration.zero;
         _dur = s?.duration ?? Duration.zero;
         _draggingMs = null;
+        _lastError = null;
         _lyrics = null;
         _lyricKeys = [];
         _lastAutoScrolledIdx = -1;
@@ -73,6 +76,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
     _modeSub = _player.modeStream.listen((_) {
       if (mounted) setState(() {});
+    });
+    _errSub = _player.errorStream.listen((msg) {
+      if (!mounted || msg.trim().isEmpty) return;
+      setState(() => _lastError = msg);
     });
     _posSub = _player.positionStream.listen((p) {
       if (!mounted) return;
@@ -105,6 +112,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     _songSub?.cancel();
     _posSub?.cancel();
     _modeSub?.cancel();
+    _errSub?.cancel();
     super.dispose();
   }
 
@@ -430,6 +438,58 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       ),
                   ],
                 ),
+                if (_lastError != null) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFB7185).withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: const Color(0xFFFB7185).withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.error_outline_rounded,
+                            color: Color(0xFFFB7185), size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _lastError!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFFECDD3),
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ),
+                        if (_song != null)
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: () {
+                              setState(() => _lastError = null);
+                              _player.jumpTo(_player.currentIndex);
+                            },
+                            child: const Text(
+                              'Coba lagi',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
 
                 // SEEKBAR

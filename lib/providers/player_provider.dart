@@ -25,6 +25,7 @@ class WhyPlayer {
   late final InnerTubeService _innertube = _ref.read(innertubeProvider);
 
   bool _initialized = false;
+  Future<void>? _initFuture;
   bool _disposed = false;
   bool _busy = false;
   bool _playing = false;
@@ -83,16 +84,26 @@ class WhyPlayer {
   double get preamp => _preamp;
   bool get eqEnabled => _eqEnabled;
 
-  Future<void> init() async {
-    if (_initialized || _disposed) return;
+  Future<void> init() {
+    if (_initialized || _disposed) return Future<void>.value();
+    return _initFuture ??= _doInit();
+  }
+
+  Future<void> _doInit() async {
     _listenPlayback();
     try {
-      await _player.setMediaSession(
-        const MediaSession(autoApplyPlaylistNavigation: false),
-      );
+      await _player
+          .setMediaSession(
+            const MediaSession(autoApplyPlaylistNavigation: false),
+          )
+          .timeout(const Duration(seconds: 4));
     } catch (_) {}
-    await _restoreEq();
-    _autoRadio = await _storage.loadAutoRadio();
+    try {
+      await _restoreEq().timeout(const Duration(seconds: 4));
+    } catch (_) {}
+    try {
+      _autoRadio = await _storage.loadAutoRadio();
+    } catch (_) {}
     _initialized = true;
   }
 
@@ -287,17 +298,19 @@ class WhyPlayer {
     if (_disposed) return;
     try {
       final artUri = YTMusicService.parseValidHttpUri(song.bestThumbnail);
-      await _player.setMediaSession(
-        MediaSession(
-          title: song.title,
-          artist: song.artist,
-          duration: song.duration,
-          autoApplyPlaylistNavigation: false,
-          artwork: artUri != null
-              ? MediaSessionArtwork.uri(artUri)
-              : MediaSessionArtwork.none,
-        ),
-      );
+      await _player
+          .setMediaSession(
+            MediaSession(
+              title: song.title,
+              artist: song.artist,
+              duration: song.duration,
+              autoApplyPlaylistNavigation: false,
+              artwork: artUri != null
+                  ? MediaSessionArtwork.uri(artUri)
+                  : MediaSessionArtwork.none,
+            ),
+          )
+          .timeout(const Duration(seconds: 4));
     } catch (_) {}
   }
 
@@ -359,10 +372,17 @@ class WhyPlayer {
 
   Future<void> openQueue(List<Song> songs, {int startIndex = 0}) async {
     if (songs.isEmpty || _disposed) return;
-    await init();
     _queue = List.of(songs);
+    final idx = startIndex.clamp(0, _queue.length - 1);
+    _currentIndex = idx;
+    _setPlaying(false);
+    _setBusy(true);
     _safeAdd(_queueCtrl, List.unmodifiable(_queue));
-    await _loadAndPlayIndex(startIndex.clamp(0, _queue.length - 1));
+    _safeAdd(_nowPlaying, _queue[idx]);
+    final token = ++_loadToken;
+    await init();
+    if (token != _loadToken || _disposed) return;
+    await _loadAndPlayIndex(idx);
   }
 
   Future<void> playNextInQueue(Song song) async {
@@ -414,7 +434,13 @@ class WhyPlayer {
 
   Future<void> jumpTo(int index) async {
     if (index < 0 || index >= _queue.length || _disposed) return;
+    _currentIndex = index;
+    _setPlaying(false);
+    _setBusy(true);
+    _safeAdd(_nowPlaying, _queue[index]);
+    final token = ++_loadToken;
     await init();
+    if (token != _loadToken || _disposed) return;
     await _loadAndPlayIndex(index);
   }
 
@@ -440,7 +466,7 @@ class WhyPlayer {
   }
 
   Future<void> togglePlay() async {
-    if (_disposed) return;
+    if (_disposed || _queue.isEmpty || currentSong == null) return;
     try {
       if (_playing) {
         await _player.pause();
@@ -452,7 +478,7 @@ class WhyPlayer {
           await _player.seek(Duration.zero);
           await _player.play();
           _setPlaying(true);
-        } else if (pbState == MpvPlaybackState.idle && currentSong != null) {
+        } else if (pbState == MpvPlaybackState.idle) {
           await _loadAndPlayIndex(_currentIndex);
         } else {
           await _player.play();
